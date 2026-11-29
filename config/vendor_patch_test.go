@@ -3,6 +3,8 @@ package config_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -13,10 +15,32 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	apiv1alpha1 "github.com/wildbitca/provider-upjet-cloudflare/apis/namespaced/api/v1alpha1"
 	dnsv1alpha1 "github.com/wildbitca/provider-upjet-cloudflare/apis/namespaced/dns/v1alpha1"
 	zonev1alpha1 "github.com/wildbitca/provider-upjet-cloudflare/apis/namespaced/zone/v1alpha1"
 	"github.com/wildbitca/provider-upjet-cloudflare/config"
 )
+
+func TestNewAPITokenGetsNoSyntheticState(t *testing.T) {
+	ctx := context.Background()
+	mem := afero.Afero{Fs: afero.NewMemMapFs()}
+	name := "example-token"
+	token := &apiv1alpha1.Token{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "cloudflare"},
+		Spec:       apiv1alpha1.TokenSpec{ForProvider: apiv1alpha1.TokenParameters{Name: &name}},
+	}
+	cfg := config.GetProviderNamespaced().Resources[token.GetTerraformResourceType()]
+	fp, err := terraform.NewFileProducer(ctx, nil, "ws", token, terraform.Setup{}, cfg, terraform.WithFileSystem(mem))
+	if err != nil {
+		t.Fatalf("NewFileProducer() = %v", err)
+	}
+	if err := fp.EnsureTFState(ctx, ""); err != nil {
+		t.Fatalf("EnsureTFState(empty ID) = %v", err)
+	}
+	if _, err := mem.Stat(filepath.Join("ws", "terraform.tfstate")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("EnsureTFState(empty ID): stat terraform.tfstate = %v, want not exist", err)
+	}
+}
 
 // Fails unless patches/upjet-skip-state-without-id.patch is applied, i.e.
 // unless the tests run after `make vendor`.

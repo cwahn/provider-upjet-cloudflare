@@ -44,12 +44,17 @@ build() {
     mkdir -p "$context/bin/linux_${arch}" "$output/runtime-images"
     cp cluster/images/provider-upjet-cloudflare/{Dockerfile,terraformrc.hcl} "$context/"
 
+    CGO_ENABLED=0 go test -mod=vendor -trimpath -count=1 -run '^TestNewAPITokenGetsNoSyntheticState$' ./config
+
     for group in "${groups[@]}"; do
         repo=$(repo_for "$group")
         image="arsvivendi-local/${repo}-${arch}"
-        CGO_ENABLED=0 go build -mod=readonly -trimpath \
+        CGO_ENABLED=0 go build -mod=vendor -trimpath \
             -ldflags "-X github.com/wildbitca/provider-upjet-cloudflare/internal/version.Version=$version -s -w" \
             -o "$context/bin/linux_${arch}/$group" "./cmd/provider/$group"
+        if [[ "$group" == api ]]; then
+            go run -mod=vendor ./scripts/check-upjet-guard "$context/bin/linux_${arch}/$group"
+        fi
         docker buildx build --load --platform "linux/$arch" --tag "$image" \
             --label 'org.opencontainers.image.source=https://github.com/cwahn/provider-upjet-cloudflare' \
             --label "org.opencontainers.image.revision=${GITHUB_SHA:?}" \
