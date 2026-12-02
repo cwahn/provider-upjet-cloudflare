@@ -1,0 +1,114 @@
+Treat the Cloudflare user-token GET 404 with error 1003 as a missing
+remote object when importing cloudflare_api_token. Its ImportState
+returns the HTTP diagnostic before the 404-aware Read can run.
+
+--- a/github.com/crossplane/upjet/v2/pkg/terraform/workspace.go
++++ b/github.com/crossplane/upjet/v2/pkg/terraform/workspace.go
+@@ -378,7 +378,8 @@
+ 		// way we can do it for now. Terraform import does not return a proper exit code for this case or
+ 		// does not support -json flag to parse the returning error in a better way.
+ 		// https://github.com/hashicorp/terraform/blob/93f9cff99ffbb8d536b276a1be40a2c45ca4a67f/internal/terraform/node_resource_import.go#L235
+-		if strings.Contains(string(out), "Cannot import non-existent remote object") {
++		if strings.Contains(string(out), "Cannot import non-existent remote object") ||
++			isCloudflareAPITokenNotFound(tr.GetTerraformResourceType(), string(out)) {
+ 			return ImportResult{
+ 				Exists: false,
+ 			}, nil
+--- /dev/null
++++ b/github.com/crossplane/upjet/v2/pkg/terraform/cloudflare_import.go
+@@ -0,0 +1,46 @@
++// SPDX-FileCopyrightText: 2026 The Crossplane Authors <https://crossplane.io>
++//
++// SPDX-License-Identifier: Apache-2.0
++
++package terraform
++
++import (
++	"encoding/json"
++	"regexp"
++	"strings"
++)
++
++var (
++	importDiagnosticWrap = regexp.MustCompile(`\r?\n(?:\x1b\[[0-9;]*m)*│(?:\x1b\[[0-9;]*m)* `)
++	userTokenNotFound    = regexp.MustCompile(`\bGET "https?://[^/"[:space:]]+/client/v4/user/tokens/[A-Za-z0-9_-]+": 404 Not Found[[:space:]]+(\{)`)
++)
++
++// isCloudflareAPITokenNotFound recognizes the HTTP diagnostic emitted by
++// cloudflare_api_token's ImportState before its 404-aware Read can run.
++func isCloudflareAPITokenNotFound(resourceType, output string) bool {
++	if resourceType != "cloudflare_api_token" {
++		return false
++	}
++	// Undo CLI diagnostic wrapping, including optional ANSI-colored margins.
++	output = importDiagnosticWrap.ReplaceAllString(output, " ")
++	match := userTokenNotFound.FindStringSubmatchIndex(output)
++	if match == nil {
++		return false
++	}
++	// Only accept the API error code from the body attached to this response,
++	// not an unrelated "code":1003 elsewhere in the command output.
++	var body struct {
++		Errors []struct {
++			Code int `json:"code"`
++		} `json:"errors"`
++	}
++	if err := json.NewDecoder(strings.NewReader(output[match[2]:])).Decode(&body); err != nil {
++		return false
++	}
++	for _, apiErr := range body.Errors {
++		if apiErr.Code == 1003 {
++			return true
++		}
++	}
++	return false
++}
+--- /dev/null
++++ b/github.com/crossplane/upjet/v2/pkg/terraform/cloudflare_import_test.go
+@@ -0,0 +1,46 @@
++// SPDX-FileCopyrightText: 2026 The Crossplane Authors <https://crossplane.io>
++//
++// SPDX-License-Identifier: Apache-2.0
++
++package terraform
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestCloudflareAPITokenImportNotFound(t *testing.T) {
++	const resourceType = "cloudflare_api_token"
++	const request = `GET "https://api.cloudflare.com/client/v4/user/tokens/0123456789abcdef0123456789abcdef":`
++	const body = `{"success":false,"errors":[{"code":1003,"message":"token not found"}]}`
++	const diagnostic = request + ` 404 Not Found ` + body
++	tests := []struct {
++		name, resourceType, output string
++		want                       bool
++	}{
++		{"missing user token", resourceType, diagnostic, true},
++		{"wrapped and colored diagnostic", resourceType,
++			"\x1b[31m╷\x1b[0m\n\x1b[31m│\x1b[0m Error: failed to make http request\n" +
++				"\x1b[31m│\x1b[0m\n\x1b[31m│\x1b[0m " + request + " 404 Not\n" +
++				"\x1b[31m│\x1b[0m Found " + strings.Replace(body, "token not found", "token not\n\x1b[31m│\x1b[0m found", 1) +
++				"\n\x1b[31m╵\x1b[0m", true},
++		{"other resource", "cloudflare_dns_record", diagnostic, false},
++		{"other error code", resourceType, strings.Replace(diagnostic, "1003", "10030", 1), false},
++		{"code not in the API response", resourceType, request + ` 404 Not Found {"errors":[]}` + "\n" + body, false},
++		{"account endpoint", resourceType, strings.Replace(diagnostic, "/user/tokens/", "/accounts/example/tokens/", 1), false},
++		{"invalid ID", resourceType, "invalid import ID: expected <token_id>", false},
++		{"unauthorized", resourceType, request + " 401 Unauthorized " + body, false},
++		{"forbidden", resourceType, request + " 403 Forbidden " + body, false},
++		{"rate limited", resourceType, request + " 429 Too Many Requests " + body, false},
++		{"server error", resourceType, request + " 503 Service Unavailable " + body, false},
++		{"transport error", resourceType, request + " context deadline exceeded", false},
++		{"wrong method", resourceType, strings.Replace(diagnostic, "GET", "DELETE", 1), false},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			if got := isCloudflareAPITokenNotFound(tt.resourceType, tt.output); got != tt.want {
++				t.Errorf("isCloudflareAPITokenNotFound() = %t, want %t", got, tt.want)
++			}
++		})
++	}
++}

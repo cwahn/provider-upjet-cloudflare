@@ -45,6 +45,7 @@ build() {
     cp cluster/images/provider-upjet-cloudflare/{Dockerfile,terraformrc.hcl} "$context/"
 
     CGO_ENABLED=0 go test -mod=vendor -trimpath -count=1 -run '^TestNewAPITokenGetsNoSyntheticState$' ./config
+    CGO_ENABLED=0 go test -mod=vendor -trimpath -count=1 github.com/crossplane/upjet/v2/pkg/terraform
 
     for group in "${groups[@]}"; do
         repo=$(repo_for "$group")
