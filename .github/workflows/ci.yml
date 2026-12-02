@@ -221,6 +221,9 @@ jobs:
       - name: Run Unit Tests
         run: make -j2 test
 
+      - name: Test vendored Upjet import classifier
+        run: go test -mod=vendor -trimpath -count=1 github.com/crossplane/upjet/v2/pkg/terraform
+
       - name: Publish Unit Test Coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
