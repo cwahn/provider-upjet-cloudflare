@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Providers share one long-running `terraform-provider-cloudflare` plugin per provider configuration instead of starting one for every OpenTofu run, when `TERRAFORM_NATIVE_PROVIDER_PATH` (set in the image) or `--terraform-native-provider-path` names the plugin. OpenTofu reattaches through `TF_REATTACH_PROVIDERS` as `registry.opentofu.org/cloudflare/cloudflare` with protocol 6, and workspaces skip `init`. `--provider-ttl` (default 100) sets how many runs a plugin serves before it is replaced. Pass `--terraform-native-provider-path=` (empty) to restore one plugin per run.
+
 ### Fixed
 
 - Retired API Tokens can finish deleting when Upjet observes them by import. The vendored Upjet patch treats only the user-token GET 404 with Cloudflare error 1003 as absence.

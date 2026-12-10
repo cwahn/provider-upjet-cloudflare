@@ -80,6 +80,8 @@ func main() {
 		enableManagementPolicies = app.Flag("enable-management-policies", "Enable support for Management Policies.").Default("true").Envar("ENABLE_MANAGEMENT_POLICIES").Bool()
 		enableChangeLogs         = app.Flag("enable-changelogs", "Enable support for capturing change logs during reconciliation.").Default("false").Envar("ENABLE_CHANGE_LOGS").Bool()
 		enableSecretCache        = app.Flag("enable-secret-cache", "Enable caching for Secrets. Disabling this can reduce memory usage at the cost of additional API server load.").Default("true").Envar("ENABLE_SECRET_CACHE").Bool()
+		pluginProcessTTL         = app.Flag("provider-ttl", "Number of CLI runs a shared Cloudflare plugin serves before it is replaced.").Default("100").Int()
+		nativeProviderPath       = app.Flag("terraform-native-provider-path", "Cloudflare plugin path for the shared plugin. Empty keeps one plugin per CLI run.").Default("").Envar("TERRAFORM_NATIVE_PROVIDER_PATH").String()
 
 		certsDirSet = false
 		certsDir    = app.Flag("certs-dir", "The directory that contains the server key and certificate.").Default(tlsServerCertDir).Envar(certsDirEnvVar).PreAction(func(_ *kingpin.ParseContext) error {
@@ -154,6 +156,10 @@ func main() {
 	metrics.Registry.MustRegister(metricRecorder)
 	metrics.Registry.MustRegister(stateMetrics)
 
+	// One scheduler serves both scopes, so they share plugins per provider configuration.
+	sharedProvider := *nativeProviderPath != ""
+	scheduler := newProviderScheduler(log, *nativeProviderPath, *providerSource, *pluginProcessTTL)
+
 	clusterOpts := tjcontroller.Options{
 		Options: xpcontroller.Options{
 			Logger:                  log,
@@ -168,8 +174,8 @@ func main() {
 			},
 		},
 		Provider:       config.GetProvider(),
-		WorkspaceStore: terraform.NewWorkspaceStore(log),
-		SetupFn:        clients.TerraformSetupBuilder(*terraformVersion, *providerSource, *providerVersion),
+		WorkspaceStore: terraform.NewWorkspaceStore(log, terraform.WithDisableInit(sharedProvider)),
+		SetupFn:        clients.TerraformSetupBuilder(*terraformVersion, *providerSource, *providerVersion, scheduler),
 		StartWebhooks:  *certsDir != "",
 	}
 
@@ -187,8 +193,8 @@ func main() {
 			},
 		},
 		Provider:       config.GetProviderNamespaced(),
-		WorkspaceStore: terraform.NewWorkspaceStore(log),
-		SetupFn:        clients.TerraformSetupBuilder(*terraformVersion, *providerSource, *providerVersion),
+		WorkspaceStore: terraform.NewWorkspaceStore(log, terraform.WithDisableInit(sharedProvider)),
+		SetupFn:        clients.TerraformSetupBuilder(*terraformVersion, *providerSource, *providerVersion, scheduler),
 		StartWebhooks:  *certsDir != "",
 	}
 
@@ -254,6 +260,23 @@ func normalizeSecretCacheArgs(args []string) []string {
 		}
 	}
 	return args
+}
+
+// newProviderScheduler shares one Cloudflare plugin per provider configuration
+// when nativeProviderPath is set. Otherwise each CLI run starts its own plugin.
+func newProviderScheduler(log logging.Logger, nativeProviderPath, providerSource string, ttl int) terraform.ProviderScheduler {
+	if nativeProviderPath == "" {
+		return terraform.NewNoOpProviderScheduler()
+	}
+	return terraform.NewSharedProviderScheduler(log, ttl,
+		terraform.WithSharedProviderOptions(
+			terraform.WithNativeProviderPath(nativeProviderPath),
+			// OpenTofu resolves the short source cloudflare/cloudflare to this
+			// address, so the reattach entry must use it.
+			terraform.WithNativeProviderName("registry.opentofu.org/"+providerSource),
+			// Cloudflare v5 is a Plugin Framework provider and serves protocol 6.
+			terraform.WithProtocolVersion(6),
+		))
 }
 
 func managerClientOptions(enableSecretCache bool) client.Options {
