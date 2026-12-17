@@ -13,10 +13,10 @@ import (
 
 const (
 	ensureTFState = "github.com/crossplane/upjet/v2/pkg/terraform.(*FileProducer).EnsureTFState"
-	// Upjet v2.5.1 after patches/upjet-skip-state-without-id.patch:
-	// 259 is the condition including tfID == ""; 260 is its early return.
-	guardLine  = 259
-	returnLine = 260
+	// Upjet v2.5.1 after patches/upjet-skip-state-without-id.patch (v2.0.4):
+	// 260 is the condition including tfID == ""; 261 is its early return.
+	guardLine  = 260
+	returnLine = 261
 )
 
 func main() {
