@@ -7,7 +7,8 @@ trap 'rm -rf "$workspace"' EXIT
 
 output="$PWD/_output/arsvivendi"
 registry=ghcr.io/cwahn
-groups=(config api d1 dns r2 workers zero)
+# arsvivendi runs the config, api, d1, dns, r2 and zero groups in one process.
+groups=(arsvivendi workers)
 
 repo_for() {
     if [[ "$1" == config ]]; then
@@ -53,7 +54,8 @@ build() {
         CGO_ENABLED=0 go build -mod=vendor -trimpath \
             -ldflags "-X github.com/wildbitca/provider-upjet-cloudflare/internal/version.Version=$version -s -w" \
             -o "$context/bin/linux_${arch}/$group" "./cmd/provider/$group"
-        if [[ "$group" == api ]]; then
+        # arsvivendi carries the api group, so its binary must keep the guard.
+        if [[ "$group" == arsvivendi ]]; then
             go run -mod=vendor ./scripts/check-upjet-guard "$context/bin/linux_${arch}/$group"
         fi
         docker buildx build --load --platform "linux/$arch" --tag "$image" \

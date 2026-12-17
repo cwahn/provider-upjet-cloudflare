@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Ars Vivendi `arsvivendi` package (`provider-cloudflare-arsvivendi`): one controller process for the ProviderConfig kinds and the `api`, `d1`, `dns`, `r2` and `zero` groups. It ships the same CRDs those six packages ship, and SafeStart still starts a controller only when its MRD is active. `internal/controller/*/arsvivendi_setup.go` chain the generated group setups, `go generate` renders its main from `hack/main.go.tmpl`, and the release publishes `arsvivendi` and `workers`.
+
 ### Fixed
 
 - `secretsstore` `Store` and `StoreSecret` (`cloudflare_secrets_store`, `cloudflare_secrets_store_secret`): `Refresh` failed with `Exists=false` and retried `Create` (`400 secret_name_already_exists`) after pod restarts or version bumps whenever `crossplane.io/external-name` carried the Terraform import path (`<account_id>/<store_id>/<secret_id>`), because `IdentifierFromProvider` wrote the composite path into `tfstate["id"]` where Terraform's `Read` expects only the bare leaf ID, while `Import` (Observe-only) conversely failed on a bare ID because `terraform import` requires the slash-joined path. Switched both resources to `scopedExternalName` (`GetExternalNameFn = IDAsExternalName`, `GetIDFn` stripping any scope prefix to the bare leaf ID, and `GetImportIDFn` building `<account_id>/[<store_id>/]<id>`), covered by unit tests and `TestSecretsStoreRefresh`.

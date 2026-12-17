@@ -24,6 +24,10 @@
 // Run Upjet generator
 //go:generate go run ../cmd/generator/main.go ..
 
+// Render the arsvivendi main from the same template the generator uses. Its
+// setup functions live in internal/controller/*/arsvivendi_setup.go.
+//go:generate bash -c "mkdir -p ../cmd/provider/arsvivendi && sed 's/{{ .Group }}/arsvivendi/g' ../hack/main.go.tmpl > ../cmd/provider/arsvivendi/zz_main.go"
+
 // Generate deepcopy methodsets and CRD manifests
 //go:generate go run -tags generate sigs.k8s.io/controller-tools/cmd/controller-gen object:headerFile=../hack/boilerplate.go.txt paths=./... crd:allowDangerousTypes=true,crdVersions=v1 output:artifacts:config=../package/crds
 

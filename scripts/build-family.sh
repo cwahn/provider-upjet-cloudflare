@@ -52,6 +52,14 @@ mkdir -p "${WORK_DIR}/crds"
 if [ "${SUBPACKAGE}" = "monolith" ]; then
     # Monolith gets all CRDs
     cp "${CRD_DIR}"/*.yaml "${WORK_DIR}/crds/"
+elif [ "${SUBPACKAGE}" = "arsvivendi" ]; then
+    # arsvivendi runs the config package and ARSVIVENDI_GROUPS in one process
+    # (see internal/controller/*/arsvivendi_setup.go), so it ships their CRDs.
+    ARSVIVENDI_GROUPS="api d1 dns r2 zero"
+    cp "${CRD_DIR}"/upjet-cloudflare.*.yaml "${WORK_DIR}/crds/"
+    for group in ${ARSVIVENDI_GROUPS}; do
+        cp "${CRD_DIR}/${group}".upjet-cloudflare.*.yaml "${WORK_DIR}/crds/"
+    done
 elif [ "${SUBPACKAGE}" = "config" ]; then
     # Config/family provider gets ProviderConfig + StoreConfig CRDs
     # These are in the upjet-cloudflare.upbound.io and upjet-cloudflare.m.upbound.io groups directly
@@ -94,6 +102,10 @@ case "${FAMILY_REPOSITORY}:${SUBPACKAGE}" in
         printf '    meta.crossplane.io/description: "%s"\n' \
             "Upjet-based Crossplane provider family for the Cloudflare API. Shared ProviderConfig for all Cloudflare sub-providers." >>"${WORK_DIR}/crossplane.yaml"
         ;;
+    ghcr.io/cwahn/provider-family-cloudflare:arsvivendi)
+        printf '    meta.crossplane.io/description: "%s"\n' \
+            "Crossplane provider for the Cloudflare ProviderConfig, api, d1, dns, r2 and zero resources in one process. Part of provider-family-cloudflare." >>"${WORK_DIR}/crossplane.yaml"
+        ;;
     ghcr.io/cwahn/provider-family-cloudflare:*)
         printf '    meta.crossplane.io/description: "%s"\n' \
             "Crossplane provider for Cloudflare ${SUBPACKAGE} resources. Part of provider-family-cloudflare." >>"${WORK_DIR}/crossplane.yaml"
@@ -110,8 +122,9 @@ if [ "${SUBPACKAGE}" != "monolith" ]; then
 YAML
 fi
 
-# Add dependsOn for sub-providers (not config, not monolith)
-if [ "${SUBPACKAGE}" != "config" ] && [ "${SUBPACKAGE}" != "monolith" ]; then
+# Add dependsOn for sub-providers (not config, arsvivendi, which carries the
+# config package, or monolith)
+if [ "${SUBPACKAGE}" != "config" ] && [ "${SUBPACKAGE}" != "arsvivendi" ] && [ "${SUBPACKAGE}" != "monolith" ]; then
     cat >>"${WORK_DIR}/crossplane.yaml" <<YAML
 spec:
   dependsOn:
