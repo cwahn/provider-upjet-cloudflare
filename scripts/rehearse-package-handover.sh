@@ -328,6 +328,11 @@ spec:
   package: "$REGISTRY/provider-cloudflare-arsvivendi:$NEW_VERSION"
   packagePullSecrets: [{name: ghcr-pull}]
   revisionActivationPolicy: Manual
+  # Its first revision keeps an empty desired state, and Crossplane only
+  # deactivates Active revisions. With dependency resolution it would stay in
+  # the lock beside the Automatic revision, which then fails on a duplicate
+  # node. arsvivendi has no dependencies.
+  skipDependencyResolution: true
   runtimeConfigRef: {name: $NEW-runtime}
 YAML
 wait_until 300 "$NEW revision" has_revision "$NEW"
