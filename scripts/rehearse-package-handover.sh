@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Rehearses moving the Cloudflare controllers from the six per-group packages
 # (family config, api, d1, dns, r2, zero) to the arsvivendi package on a
-# throwaway kind cluster:
+# throwaway kind cluster, the way the production pull requests do it:
 #
 #   1. install the six packages, activate five kinds and create objects;
-#   2. add arsvivendi with revisionActivationPolicy Manual (co-owner, no pod);
-#   3. hand over: deactivate the six revisions, then activate arsvivendi;
-#   4. roll back, then hand over again;
-#   5. delete the six Providers and switch arsvivendi to Automatic.
+#   2. PR1 adds arsvivendi with revisionActivationPolicy Manual. Its revision
+#      only co-owns what it ships and starts no pod. The six Providers stay
+#      untouched: in Crossplane 2.4 any Provider spec change creates a new
+#      revision, and under Manual that deactivates the running one at once;
+#   3. PR2 sets arsvivendi to Automatic and deletes the six Providers, in the
+#      order the Flux units prune them. arsvivendi takes control once the last
+#      per-group revision is gone;
+#   4. reverting PR2 sets arsvivendi back to Manual and recreates the six;
+#   5. PR2 again.
 #
-# Each step checks which revision controls every object arsvivendi ships, the
-# MRD states, the managed resource UIDs, and which pod reconciles new objects.
+# Each step checks the controller of every object arsvivendi ships, the MRD
+# states, the managed resource UIDs, and which pods reconcile new objects.
 # All names are synthetic. Managed resources are paused and Observe-only, and
 # the ProviderConfigs carry no credentials, so nothing calls Cloudflare.
 set -euo pipefail
@@ -39,27 +44,15 @@ MR_LIST=$(IFS=,; echo "${KINDS[*]}")
 SHIPPED='select((.kind == "CustomResourceDefinition" and (.spec.group | test("^upjet-cloudflare[.](m[.])?upbound[.]io$")))
     or (.kind == "ManagedResourceDefinition" and (.spec.group | test("^(api|d1|dns|r2|zero)[.]upjet-cloudflare[.](m[.])?upbound[.]io$"))))'
 CONTROLLER='((.metadata.ownerReferences // []) | map(select(.controller == true) | .name) | first)'
+# The controller each object has while the six per-group packages run.
+# shellcheck disable=SC2016 # $revs is a jq variable.
+OLD_CONTROLLER='(if .kind == "CustomResourceDefinition" then $revs.family else $revs[.spec.group | split(".")[0]] end)'
 
 log() { printf '\n== %s\n' "$*"; }
 fail() {
     echo "FAIL: $*" >&2
     exit 1
 }
-
-diagnose() {
-    local rc=$?
-    ((rc == 0)) && return
-    log "diagnostics (exit $rc)"
-    kubectl get providers.pkg.crossplane.io,providerrevisions.pkg.crossplane.io -o wide || true
-    kubectl get providerrevisions.pkg.crossplane.io -o json |
-        jq -r '.items[] | "\(.metadata.name) \(.spec.desiredState) \([.status.conditions[]? | "\(.type)=\(.status):\(.reason) \(.message // "")"])"' || true
-    echo "controllers of the shipped objects:"
-    shipped | jq -r ".[] | $CONTROLLER // \"none\"" | sort | uniq -c || true
-    kubectl -n "$NS" get deploy,pods -o wide || true
-    kubectl -n "$NS" get events --sort-by=.lastTimestamp | tail -40 || true
-    kubectl -n "$NS" logs deploy/crossplane --tail=80 || true
-}
-trap diagnose EXIT
 
 # wait_until <seconds> <what> <command...> retries the command until it succeeds.
 wait_until() {
@@ -83,7 +76,7 @@ package_of() {
 revision_of() { kubectl get providers.pkg.crossplane.io "$1" -o jsonpath='{.status.currentRevision}'; }
 revisions_json() {
     local p
-    for p in "${OLD[@]}"; do jq -n --arg k "$p" --arg v "$(revision_of "old-$p" 2>/dev/null || true)" '{($k): $v}'; done | jq -s add
+    for p in "${OLD[@]}"; do jq -n --arg k "$p" --arg v "$(revision_of "old-$p" 2>/dev/null || true)" '{($k): $v}'; done | jq -s -c add
 }
 
 shipped() {
@@ -95,6 +88,7 @@ shipped() {
 # count_where <jq filter over one object> prints how many shipped objects match.
 count_where() { shipped | jq --argjson revs "$(revisions_json)" --arg new "$(revision_of "$NEW" 2>/dev/null || true)" "[.[] | select($1)] | length"; }
 
+# expect_none <jq filter> <message> fails, listing examples, if any object matches.
 expect_none() {
     local n
     n=$(count_where "$1")
@@ -104,26 +98,17 @@ expect_none() {
         fail "$2: $n object(s)"
     }
 }
+# shellcheck disable=SC2016 # $new is a jq variable.
+NOT_CO_OWNED='(.metadata.ownerReferences // []) | map(select(.name == $new and .controller != true)) | length == 0'
+check_old_layout() { expect_none "$CONTROLLER != $OLD_CONTROLLER" "not controlled by their per-group revision"; }
+check_new_layout() { expect_none "$CONTROLLER != \$new" "not controlled by the $NEW revision"; }
+check_co_owned() { expect_none "$NOT_CO_OWNED" "without a plain owner reference to the $NEW revision"; }
 
-# The controller each object has while the six per-group packages run.
-# shellcheck disable=SC2016 # $revs is a jq variable.
-OLD_CONTROLLER='(if .kind == "CustomResourceDefinition" then $revs.family else $revs[.spec.group | split(".")[0]] end)'
-
-check_old_layout() {
-    expect_none "$CONTROLLER != $OLD_CONTROLLER" "not controlled by their per-group revision"
-}
-check_new_layout() {
-    expect_none "$CONTROLLER != \$new" "not controlled by the $NEW revision"
-}
-check_co_owned() {
-    expect_none "(.metadata.ownerReferences // []) | map(select(.name == \$new and .controller != true)) | length == 0" \
-        "without a plain owner reference to the $NEW revision"
-}
 # Predicates for wait_until. A failed kubectl call makes them false.
 all_shipped() { [[ $(count_where 'true') == "$EXPECTED_OBJECTS" ]]; }
-no_controllers() { all_shipped && [[ $(count_where "$CONTROLLER != null") == 0 ]]; }
 old_layout() { all_shipped && [[ $(count_where "$CONTROLLER != $OLD_CONTROLLER") == 0 ]]; }
 new_layout() { all_shipped && [[ $(count_where "$CONTROLLER != \$new") == 0 ]]; }
+co_owned() { all_shipped && [[ $(count_where "$NOT_CO_OWNED") == 0 ]]; }
 
 snapshot() {
     {
@@ -135,7 +120,7 @@ snapshot() {
     } | sort
 }
 # check_snapshot fails unless every MRD keeps its state and every object
-# recorded before the hand-over keeps its UID.
+# recorded at the baseline keeps its UID.
 check_snapshot() {
     local now missing
     now=$(snapshot)
@@ -193,40 +178,86 @@ deployments_of() {
     kubectl -n "$NS" get deploy -o json |
         jq -r --arg r "$1" '.items[] | select(any(.metadata.ownerReferences[]?; .name == $r)) | "\(.metadata.name) \(.status.readyReplicas // 0)"'
 }
-no_deployment() { [[ -z $(deployments_of "$1") ]]; }
 deployment_ready() { deployments_of "$1" | grep -q -E ' [1-9][0-9]*$'; }
+# provider_pods <provider> prints the runtime Deployments of any of its revisions.
+provider_pods() {
+    kubectl -n "$NS" get deploy -o json |
+        jq -r --arg p "$1-" '.items[] | select(any(.metadata.ownerReferences[]?; .name | startswith($p))) | .metadata.name'
+}
+no_provider_pods() { [[ -z $(provider_pods "$1") ]]; }
 revision_healthy() {
     [[ $(kubectl get providerrevisions.pkg.crossplane.io "$1" \
         -o jsonpath='{.status.conditions[?(@.type=="RevisionHealthy")].status}') == True ]]
 }
-set_state() { kubectl patch providerrevisions.pkg.crossplane.io "$1" --type merge -p "{\"spec\":{\"desiredState\":\"$2\"}}" >/dev/null; }
+has_revision() { [[ -n $(revision_of "$1" 2>/dev/null) ]]; }
+set_policy() { kubectl patch providers.pkg.crossplane.io "$1" --type merge -p "{\"spec\":{\"revisionActivationPolicy\":\"$2\"}}" >/dev/null; }
 
-deactivate_old() {
-    local p
-    for p in "${OLD[@]}"; do set_state "$(revision_of "old-$p")" Inactive; done
-    wait_until 300 "the per-group revisions to release every object" no_controllers
-    for p in "${OLD[@]}"; do wait_until 300 "old-$p pod to stop" no_deployment "$(revision_of "old-$p")"; done
-}
-activate_old() {
-    local p
-    for p in "${OLD[@]}"; do set_state "$(revision_of "old-$p")" Active; done
-    for p in "${OLD[@]}"; do
-        wait_until 300 "old-$p to be healthy" revision_healthy "$(revision_of "old-$p")"
-        wait_until 300 "old-$p pod" deployment_ready "$(revision_of "old-$p")"
+create_old() {
+    local p skip
+    for p in "$@"; do
+        skip=true
+        [[ $p == family ]] && skip=false
+        kubectl apply -f - <<YAML
+apiVersion: pkg.crossplane.io/v1
+kind: Provider
+metadata: {name: old-$p}
+spec: {package: "$(package_of "$p")", skipDependencyResolution: $skip}
+YAML
     done
-    wait_until 300 "the per-group revisions to control every object" old_layout
 }
-deactivate_new() {
-    set_state "$(revision_of "$NEW")" Inactive
-    wait_until 300 "the $NEW revision to release every object" no_controllers
-    wait_until 300 "$NEW pod to stop" no_deployment "$(revision_of "$NEW")"
+wait_old_running() {
+    local p
+    for p in "${OLD[@]}"; do
+        wait_until 300 "old-$p revision" has_revision "old-$p"
+        wait_until 600 "old-$p to be healthy" revision_healthy "$(revision_of "old-$p")"
+        wait_until 600 "old-$p pod" deployment_ready "$(revision_of "old-$p")"
+    done
+    wait_until 600 "the per-group revisions to control every object" old_layout
 }
-activate_new() {
-    set_state "$(revision_of "$NEW")" Active
-    wait_until 300 "$NEW to be healthy" revision_healthy "$(revision_of "$NEW")"
-    wait_until 300 "$NEW pod" deployment_ready "$(revision_of "$NEW")"
-    wait_until 300 "the $NEW revision to control every object" new_layout
+
+# pr2 sets arsvivendi to Automatic and deletes the six Providers. Flux applies
+# and prunes the providers unit first; the api and d1 units depend on it.
+pr2() {
+    local t0=$SECONDS p
+    set_policy "$NEW" Automatic
+    for p in family dns r2 zero; do kubectl delete providers.pkg.crossplane.io "old-$p" --wait=false; done
+    sleep 30
+    echo "objects $NEW controls while old-api and old-d1 remain: $(count_where "$CONTROLLER == \$new")"
+    for p in api d1; do kubectl delete providers.pkg.crossplane.io "old-$p" --wait=false; done
+    wait_until 600 "$NEW to control every object" new_layout
+    wait_until 600 "$NEW to be healthy" revision_healthy "$(revision_of "$NEW")"
+    wait_until 600 "$NEW pod" deployment_ready "$(revision_of "$NEW")"
+    echo "hand-over: $((SECONDS - t0))s from the first deletion to a ready $NEW pod"
+    wait_until 300 "per-group revisions to be deleted" bash -c \
+        "[[ -z \$(kubectl get providerrevisions.pkg.crossplane.io -o name | grep '/old-') ]]"
+    for p in "${OLD[@]}"; do no_provider_pods "old-$p" || fail "old-$p still runs a pod"; done
 }
+
+# revert_pr2 sets arsvivendi back to Manual and recreates the six Providers.
+revert_pr2() {
+    local t0=$SECONDS
+    set_policy "$NEW" Manual
+    create_old "${OLD[@]}"
+    wait_old_running
+    wait_until 300 "$NEW pods to stop" no_provider_pods "$NEW"
+    echo "rollback: $((SECONDS - t0))s to six ready per-group pods"
+    wait_until 300 "the new $NEW revision to co-own every object" co_owned
+}
+
+diagnose() {
+    local rc=$?
+    ((rc == 0)) && return
+    log "diagnostics (exit $rc)"
+    kubectl get providers.pkg.crossplane.io,providerrevisions.pkg.crossplane.io -o wide || true
+    kubectl get providerrevisions.pkg.crossplane.io -o json |
+        jq -r '.items[] | "\(.metadata.name) \(.spec.desiredState) \([.status.conditions[]? | "\(.type)=\(.status):\(.reason) \(.message // "")"])"' || true
+    echo "controllers of the shipped objects:"
+    shipped | jq -r ".[] | $CONTROLLER // \"none\"" | sort | uniq -c || true
+    kubectl -n "$NS" get deploy,pods -o wide || true
+    kubectl -n "$NS" get events --sort-by=.lastTimestamp | tail -40 || true
+    kubectl -n "$NS" logs deploy/crossplane --tail=80 || true
+}
+trap diagnose EXIT
 
 for t in kind helm kubectl jq docker; do command -v "$t" >/dev/null || fail "$t is not installed"; done
 
@@ -242,23 +273,14 @@ kubectl -n "$NS" create secret docker-registry ghcr-pull --docker-server=ghcr.io
     --docker-username="${GHCR_USER:?}" --docker-password="${GHCR_TOKEN:?}" >/dev/null
 
 log "six per-group packages at $OLD_VERSION"
-for p in "${OLD[@]}"; do
-    skip=true
-    [[ $p == family ]] && skip=false
-    kubectl apply -f - <<YAML
-apiVersion: pkg.crossplane.io/v1
-kind: Provider
-metadata: {name: old-$p}
-spec: {package: "$(package_of "$p")", skipDependencyResolution: $skip}
-YAML
-done
+create_old "${OLD[@]}"
 kubectl wait providers.pkg.crossplane.io --all --for=condition=Healthy --timeout=15m
 kubectl apply -f - <<YAML
 apiVersion: apiextensions.crossplane.io/v1alpha1
 kind: ManagedResourceActivationPolicy
 metadata: {name: rehearsal}
 spec:
-  activate: [$(IFS=,; echo "${KINDS[*]}")]
+  activate: [$MR_LIST]
 YAML
 for k in "${KINDS[@]}"; do
     wait_until 300 "CRD $k" kubectl get crd "$k"
@@ -283,10 +305,8 @@ check_old_layout
 BASE=$(snapshot)
 echo "baseline: $(grep -c '^mrd ' <<<"$BASE") MRDs ($(grep -c '^mrd .* Active$' <<<"$BASE") Active), $(grep -c '^mr ' <<<"$BASE") managed resources, $(grep -c '^pc ' <<<"$BASE") ProviderConfigs"
 
-log "PR1: old Providers Manual, $NEW added with Manual"
-for p in "${OLD[@]}"; do
-    kubectl patch providers.pkg.crossplane.io "old-$p" --type merge -p '{"spec":{"revisionActivationPolicy":"Manual"}}' >/dev/null
-done
+log "PR1: add $NEW with Manual; the six Providers stay untouched"
+before_revs=$(revisions_json)
 kubectl apply -f - <<YAML
 apiVersion: pkg.crossplane.io/v1beta1
 kind: DeploymentRuntimeConfig
@@ -310,63 +330,44 @@ spec:
   revisionActivationPolicy: Manual
   runtimeConfigRef: {name: $NEW-runtime}
 YAML
-wait_until 300 "$NEW revision" bash -c "[[ -n \$(kubectl get providers.pkg.crossplane.io $NEW -o jsonpath='{.status.currentRevision}') ]]"
-NEW_REV=$(revision_of "$NEW")
-wait_until 600 "$NEW revision to be healthy" revision_healthy "$NEW_REV"
-state=$(kubectl get providerrevisions.pkg.crossplane.io "$NEW_REV" -o jsonpath='{.spec.desiredState}')
-echo "$NEW revision $NEW_REV desiredState='$state'"
-[[ $state != Active ]] || fail "$NEW revision is Active before the hand-over"
+wait_until 300 "$NEW revision" has_revision "$NEW"
+wait_until 600 "$NEW revision to be healthy" revision_healthy "$(revision_of "$NEW")"
+state=$(kubectl get providerrevisions.pkg.crossplane.io "$(revision_of "$NEW")" -o jsonpath='{.spec.desiredState}')
+echo "$NEW revision $(revision_of "$NEW") desiredState='$state'"
+[[ $state != Active ]] || fail "$NEW revision is Active before PR2"
 sleep 30
-no_deployment "$NEW_REV" || fail "$NEW started a pod before the hand-over"
+no_provider_pods "$NEW" || fail "$NEW started a pod before PR2"
+[[ $(revisions_json) == "$before_revs" ]] || fail "PR1 changed a per-group revision: $before_revs -> $(revisions_json)"
+for p in "${OLD[@]}"; do deployment_ready "$(revision_of "old-$p")" || fail "old-$p pod is not ready after PR1"; done
 check_co_owned
 check_old_layout
 check_snapshot
-echo "ok: $NEW co-owns all $EXPECTED_OBJECTS objects without a pod; per-group revisions still control them"
+echo "ok: $NEW co-owns all $EXPECTED_OBJECTS objects without a pod; per-group revisions and pods unchanged"
 
-log "hand-over"
-deactivate_old
-echo "ok: every object released, per-group pods gone"
-activate_new
+log "PR2: $NEW to Automatic, delete the six Providers"
+pr2
 check_new_layout
 check_snapshot
+for k in "${KINDS[@]}"; do kubectl get crd "$k" >/dev/null || fail "CRD $k was deleted"; done
 create_objects after
 wait_until 300 "$NEW to reconcile new objects" all_paused after
-echo "ok: $NEW controls all $EXPECTED_OBJECTS objects; states and UIDs unchanged; its pod reconciles every kind"
+echo "ok: $NEW controls all $EXPECTED_OBJECTS objects; MRD states and UIDs unchanged; its pod reconciles every kind"
 
-log "rollback"
-deactivate_new
-activate_old
+log "revert PR2"
+revert_pr2
 check_old_layout
 check_snapshot
 create_objects rollback
 wait_until 300 "the per-group pods to reconcile new objects" all_paused rollback
 echo "ok: per-group revisions control every object again and reconcile every kind"
 
-log "hand-over again"
-deactivate_old
-activate_new
+log "PR2 again"
+pr2
 check_new_layout
 check_snapshot
+for k in "${KINDS[@]}"; do kubectl get crd "$k" >/dev/null || fail "CRD $k was deleted"; done
 create_objects again
 wait_until 300 "$NEW to reconcile new objects" all_paused again
-echo "ok"
-
-log "PR2: delete the six Providers, $NEW to Automatic"
-for p in "${OLD[@]}"; do kubectl delete providers.pkg.crossplane.io "old-$p" --wait=true --timeout=5m; done
-wait_until 300 "per-group revisions to be deleted" bash -c \
-    "[[ -z \$(kubectl get providerrevisions.pkg.crossplane.io -o name | grep -v '/$NEW-') ]]"
-sleep 60
-[[ $(count_where 'true') == "$EXPECTED_OBJECTS" ]] || fail "objects lost after deleting the Providers: $(count_where 'true') left"
-check_new_layout
-for k in "${KINDS[@]}"; do kubectl get crd "$k" >/dev/null || fail "CRD $k was deleted"; done
-check_snapshot
-kubectl patch providers.pkg.crossplane.io "$NEW" --type merge -p '{"spec":{"revisionActivationPolicy":"Automatic"}}' >/dev/null
-sleep 30
-[[ $(revision_of "$NEW") == "$NEW_REV" ]] || fail "switching to Automatic created a new revision"
-[[ $(kubectl get providerrevisions.pkg.crossplane.io "$NEW_REV" -o jsonpath='{.spec.desiredState}') == Active ]] ||
-    fail "$NEW revision is no longer Active"
-create_objects final
-wait_until 300 "$NEW to reconcile new objects" all_paused final
 kubectl get providers.pkg.crossplane.io,providerrevisions.pkg.crossplane.io
 echo "ok: every object, CRD and managed resource survived; $NEW controls all $EXPECTED_OBJECTS"
 log "rehearsal passed"
