@@ -1,0 +1,34 @@
+name: Rehearse Ars Vivendi package hand-over
+
+# Moves the Cloudflare controllers from the six per-group packages to the
+# arsvivendi package, rolls back, and moves them again on a throwaway kind
+# cluster. See scripts/rehearse-package-handover.sh.
+on:
+  push:
+    branches: ['arsvivendi/rehearse-*']
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: rehearse-package-handover-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  handover:
+    if: github.repository == 'cwahn/provider-upjet-cloudflare'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rehearse
+        env:
+          OLD_VERSION: v2.0.1-arsvivendi.5
+          NEW_VERSION: v2.0.4-arsvivendi.1
+          CROSSPLANE_VERSION: '2.4.2'
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/rehearse-package-handover.sh
